@@ -15,7 +15,9 @@ from src.customs_exporter import (
     load_state,
     merge_query,
     new_task,
+    page_matches_task,
     parse_count,
+    parse_periods,
     query_for_task,
     split_front_task,
 )
@@ -186,6 +188,41 @@ class CustomsExporterTests(unittest.TestCase):
     def test_parse_count(self) -> None:
         self.assertEqual(parse_count("共查询到 9,876 条数据"), 9876)
         self.assertIsNone(parse_count("验证已失效"))
+
+    def test_parse_periods(self) -> None:
+        text = (
+            "起止时间: 2023年7月-12月\n"
+            "起止时间：2024年2月\n"
+            "起止时间：2025年1月 至 2025年6月"
+        )
+        self.assertEqual(
+            parse_periods(text),
+            [(2023, 7, 12), (2024, 2, 2), (2025, 1, 6)],
+        )
+
+    def test_page_match_rejects_stale_month_range(self) -> None:
+        query = {
+            "year": 2023,
+            "start_month": 1,
+            "end_month": 12,
+        }
+        task = {
+            "first_code": "39269010",
+            "start_month": 7,
+            "end_month": 12,
+        }
+        stale_text = "起止时间: 2023年1月-6月 商品: 39269010 共查询到 3,178 条数据"
+        current_text = "起止时间: 2023年7月-12月 商品: 39269010 共查询到 3,409 条数据"
+        self.assertEqual(page_matches_task(stale_text, task, query), (False, 3178))
+        self.assertEqual(page_matches_task(current_text, task, query), (True, 3409))
+
+    def test_page_match_requires_exact_single_month(self) -> None:
+        query = {"year": 2023, "start_month": 1, "end_month": 12}
+        task = {"first_code": "39269010", "start_month": 7, "end_month": 7}
+        range_text = "起止时间: 2023年7月-12月 39269010 共查询到 3,409 条数据"
+        month_text = "起止时间: 2023年7月 39269010 共查询到 900 条数据"
+        self.assertEqual(page_matches_task(range_text, task, query), (False, 3409))
+        self.assertEqual(page_matches_task(month_text, task, query), (True, 900))
 
     def test_inspect_gb18030_csv(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

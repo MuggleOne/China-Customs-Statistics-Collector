@@ -22,11 +22,16 @@ from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 STATE_VERSION = 1
 DIRECTIONS = {"import": "1", "export": "0"}
 COUNT_RE = re.compile(r"共查询到\s*([0-9,]+)\s*条数据")
+PERIOD_RE = re.compile(
+    r"起止时间\s*[:：]\s*(\d{4})年\s*(\d{1,2})月"
+    r"(?:\s*[-－–—至到]\s*(?:(\d{4})年\s*)?(\d{1,2})月)?"
+)
 DEFAULT_DOWNLOAD_GLOB = "数据导出*.csv"
 CSV_ENCODINGS = ("gb18030", "utf-8-sig", "utf-8", "gbk")
 APPLESCRIPT_DIR = Path(__file__).with_name("applescript")
 NAVIGATE_SCRIPT = APPLESCRIPT_DIR / "navigate_edge.applescript"
 DOM_CLICK_SCRIPT = APPLESCRIPT_DIR / "click_dom.applescript"
+READ_PAGE_SCRIPT = APPLESCRIPT_DIR / "read_page_text.applescript"
 
 
 @dataclass(frozen=True)
@@ -363,7 +368,7 @@ def open_url(url: str) -> None:
     run(["osascript", str(NAVIGATE_SCRIPT), url])
 
 
-def copy_page_text() -> str:
+def copy_page_text_with_keyboard() -> str:
     edge_events(
         'tell application "Microsoft Edge" to activate',
         'tell application "System Events" to keystroke "a" using command down',
@@ -372,24 +377,81 @@ def copy_page_text() -> str:
     return run(["pbpaste"]).stdout
 
 
+def read_page_text(settings: Settings) -> str:
+    if settings.click_method == "javascript":
+        if not READ_PAGE_SCRIPT.is_file():
+            raise FileNotFoundError(f"Page text helper not found: {READ_PAGE_SCRIPT}")
+        try:
+            return run(["osascript", str(READ_PAGE_SCRIPT)]).stdout
+        except subprocess.CalledProcessError as error:
+            message = (error.stderr or error.stdout or str(error)).strip()
+            raise RuntimeError(
+                "Edge refused JavaScript page reading. Enable Edge menu: "
+                "View/查看 -> Developer/开发人员 -> Allow JavaScript from Apple Events/"
+                f"允许 Apple 事件中的 JavaScript. Details: {message}"
+            ) from error
+    return copy_page_text_with_keyboard()
+
+
 def parse_count(text: str) -> int | None:
     match = COUNT_RE.search(text)
     return int(match.group(1).replace(",", "")) if match else None
 
 
-def wait_for_page(task: dict[str, Any], timeout: float, interval: float) -> int:
+def parse_periods(text: str) -> list[tuple[int, int, int]]:
+    periods: list[tuple[int, int, int]] = []
+    for year, start_month, end_year, end_month in PERIOD_RE.findall(text):
+        start = int(start_month)
+        if end_year and int(end_year) != int(year):
+            continue
+        periods.append((int(year), start, int(end_month) if end_month else start))
+    return periods
+
+
+def page_matches_task(
+    text: str,
+    task: dict[str, Any],
+    query: dict[str, Any],
+) -> tuple[bool, int | None]:
+    count = parse_count(text)
+    if count is None:
+        return False, None
+    expected_period = (
+        int(query["year"]),
+        int(task.get("start_month", query["start_month"])),
+        int(task.get("end_month", query["end_month"])),
+    )
+    period_matches = expected_period in parse_periods(text)
+    code_matches = count == 0 or str(task["first_code"]) in text
+    return period_matches and code_matches, count
+
+
+def wait_for_page(
+    settings: Settings,
+    task: dict[str, Any],
+    query: dict[str, Any],
+    timeout: float,
+    interval: float,
+) -> int:
     deadline = time.monotonic() + timeout
     last_text = ""
     while time.monotonic() < deadline:
         time.sleep(interval)
-        last_text = copy_page_text()
-        count = parse_count(last_text)
-        if count is not None and (count == 0 or str(task["first_code"]) in last_text):
+        last_text = read_page_text(settings)
+        matched, count = page_matches_task(last_text, task, query)
+        if matched and count is not None:
             return count
     snippet = " ".join(last_text[:600].split())
+    expected_period = (
+        int(query["year"]),
+        int(task.get("start_month", query["start_month"])),
+        int(task.get("end_month", query["end_month"])),
+    )
     raise TimeoutError(
-        "No usable result page appeared. Refresh the human verification in Edge and retry. "
-        f"Last text: {snippet}"
+        "No usable result page appeared for "
+        f"period={expected_period[0]}-{expected_period[1]:02d}..{expected_period[2]:02d} "
+        f"code={task['first_code']}. Refresh the human verification in Edge and retry. "
+        f"Observed periods={parse_periods(last_text)}. Last text: {snippet}"
     )
 
 
@@ -606,7 +668,13 @@ def export_task(settings: Settings, state: dict[str, Any], task: dict[str, Any])
     state["active"] = {"task_id": task["task_id"], "phase": "opening", "updated_at": now_text()}
     save_state(settings, state)
     open_url(url)
-    record_count = wait_for_page(task, settings.timeout_seconds, settings.interval_seconds)
+    record_count = wait_for_page(
+        settings,
+        task,
+        effective_query,
+        settings.timeout_seconds,
+        settings.interval_seconds,
+    )
     print(f"COUNT {task['task_id']} rows={record_count}", flush=True)
     state["active"] = {
         "task_id": task["task_id"],
@@ -678,7 +746,13 @@ def export_task(settings: Settings, state: dict[str, Any], task: dict[str, Any])
             last_error = error
             if attempt < settings.export_attempts:
                 open_url(url)
-                wait_for_page(task, settings.timeout_seconds, settings.interval_seconds)
+                wait_for_page(
+                    settings,
+                    task,
+                    effective_query,
+                    settings.timeout_seconds,
+                    settings.interval_seconds,
+                )
     if downloaded is None:
         raise RuntimeError(f"Export failed after retries: {last_error}")
 
@@ -909,6 +983,7 @@ def command_doctor(settings: Settings, args: argparse.Namespace) -> int:
         "click_script_exists": settings.click_script.is_file(),
         "navigate_script_exists": NAVIGATE_SCRIPT.is_file(),
         "dom_click_script_exists": DOM_CLICK_SCRIPT.is_file(),
+        "read_page_script_exists": READ_PAGE_SCRIPT.is_file(),
         "osascript_available": shutil.which("osascript") is not None,
         "pbcopy_available": shutil.which("pbcopy") is not None,
         "pbpaste_available": shutil.which("pbpaste") is not None,

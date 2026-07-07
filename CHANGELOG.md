@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- Prevented a stale result page from a previous month range from being accepted as the current task.
+- Added exact displayed year and month-range validation before reading the result count or clicking Export.
+- Read result-page text through Edge JavaScript in JavaScript click mode, avoiding accidental Terminal text capture when keyboard focus changes.
+
 ### Added
 
 - Automatically split an oversized single-commodity query by month range.

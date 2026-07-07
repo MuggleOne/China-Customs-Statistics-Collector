@@ -45,7 +45,7 @@ python3 src/customs_exporter.py --config config/config.json status
 ## 2. 项目文件
 
 - `src/customs_exporter.py`：主程序，包含配置加载、URL 构造、浏览器控制、状态保存、CSV 校验和合并。
-- `src/applescript/`：Edge 导航与按钮点击脚本。
+- `src/applescript/`：Edge 导航、页面读取与按钮点击脚本。
 - `config/config.json`：当前实际运行配置；被 `.gitignore` 排除，不建议公开提交。
 - `config/config.example.json`：最小示例配置。
 - `data/商品参数导出.csv`：当前使用的真实商品编码表。
@@ -75,6 +75,7 @@ customs-export-standalone/
 │   ├── customs_exporter.py
 │   └── applescript/
 │       ├── navigate_edge.applescript
+│       ├── read_page_text.applescript
 │       ├── click_dom.applescript
 │       └── click_named.applescript
 ├── scripts/
@@ -343,7 +344,7 @@ python3 src/customs_exporter.py --config config/config.json merge --query 2024_i
 
 1. 从历史 `base_url` 替换 `pageNum`、`iEType`、年份、月份、编码长度和 `outerValue1`。
 2. 通过 AppleScript 直接设置 Edge 当前标签页 URL。
-3. 从页面可见文字中读取“共查询到 X 条数据”。
+3. 通过 Edge 页面脚本读取页面文字，并核对年份、起止月份、首个商品编码和“共查询到 X 条数据”。只有这些信息都与当前任务一致时才继续导出，避免把上一个月份任务的旧页面误判为已加载完成。
 4. 如果超过 10,000 条，先按商品编码二分；单编码仍超限时自动按月份区间二分，直到单月。
 5. 精确点击网页“导出数据”。
 6. 等待确认弹窗，再点击“确定”。
@@ -434,6 +435,8 @@ macOS 顶部菜单栏 → 查看 → 开发人员 → 允许 Apple 事件中的 
 ### 页面没有出现“共查询到 X 条数据”
 
 通常表示滑块验证过期、查询 URL 失效或页面尚未加载完成。回到网站人工验证并执行一次小查询，然后重新运行相同 `run` 命令；不要执行 `reset`。
+
+程序会等待页面显示的年份、起止月份和首个商品编码与当前任务完全一致。若 Edge 仍停留在上一月份区间，程序会继续等待并最终报超时，而不会使用旧页面的行数执行导出。
 
 ### 修改配置后提示配置指纹不一致
 
