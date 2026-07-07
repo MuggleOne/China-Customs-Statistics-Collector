@@ -1,0 +1,137 @@
+from __future__ import annotations
+
+import csv
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from src.customs_exporter import (
+    build_query_url,
+    initialize_state,
+    inspect_csv,
+    load_settings,
+    merge_query,
+    parse_count,
+)
+
+
+BASE_URL = (
+    "http://stats.customs.gov.cn/queryData/queryDataList?"
+    "pageNum=9&codeLength=4&orderType=CODE%20ASC%20DEFAULT&iEType=1&"
+    "year=2019&startMonth=1&endMonth=1&outerField1=CODE_TS&outerValue1="
+)
+
+
+class CustomsExporterTests(unittest.TestCase):
+    def make_settings(self, directory: Path):
+        codes = directory / "codes.csv"
+        codes.write_text("商品编码,年份\n01012100,2018\n01012900,2018\n01013010,2018\n", encoding="utf-8")
+        config = directory / "config.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "base_url": BASE_URL,
+                    "commodity_csv": "codes.csv",
+                    "commodity_year": 2018,
+                    "output_dir": "output",
+                    "state_file": "state.json",
+                    "queries": [
+                        {
+                            "name": "sample",
+                            "direction": "export",
+                            "year": 2018,
+                            "start_month": 2,
+                            "end_month": 3,
+                            "start_index": 1,
+                            "end_index": 3,
+                            "batch_size": 2,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return load_settings(config)
+
+    def test_build_query_url_replaces_variable_fields(self) -> None:
+        query = {
+            "direction": "export",
+            "year": 2018,
+            "start_month": 2,
+            "end_month": 12,
+            "code_length": 8,
+        }
+        url = build_query_url(BASE_URL, query, ["01012100", "01012900"])
+        params = parse_qs(urlparse(url).query, keep_blank_values=True)
+        self.assertEqual(params["pageNum"], ["1"])
+        self.assertEqual(params["iEType"], ["0"])
+        self.assertEqual(params["year"], ["2018"])
+        self.assertEqual(params["startMonth"], ["2"])
+        self.assertEqual(params["endMonth"], ["12"])
+        self.assertEqual(params["outerValue1"], ["01012100,01012900"])
+        self.assertIn("CODE%20ASC%20DEFAULT", url)
+
+    def test_initialize_state_batches_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            settings = self.make_settings(Path(temporary))
+            state = initialize_state(settings)
+            self.assertEqual(len(state["queue"]), 2)
+            self.assertEqual(state["queue"][0]["codes"], ["01012100", "01012900"])
+            self.assertEqual(state["queue"][1]["codes"], ["01013010"])
+
+    def test_parse_count(self) -> None:
+        self.assertEqual(parse_count("共查询到 9,876 条数据"), 9876)
+        self.assertIsNone(parse_count("验证已失效"))
+
+    def test_inspect_gb18030_csv(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "raw.csv"
+            with path.open("w", encoding="gb18030", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["商品编码", "金额", ""])
+                writer.writerow(["01012100", "12.5", ""])
+            count, encoding, header = inspect_csv(path)
+            self.assertEqual((count, encoding, header), (1, "gb18030", ["商品编码", "金额"]))
+
+    def test_merge_verified_raw_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            settings = self.make_settings(root)
+            raw_dir = settings.output_dir / "raw" / "sample"
+            raw_dir.mkdir(parents=True)
+            completed = {}
+            for index, code in enumerate(("01012100", "01012900"), start=1):
+                path = raw_dir / f"part{index}.csv"
+                with path.open("w", encoding="gb18030", newline="") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(["商品编码", "金额", ""])
+                    writer.writerow([code, str(index), ""])
+                completed[f"part{index}"] = {
+                    "task_id": f"part{index}",
+                    "query_name": "sample",
+                    "start_index": index,
+                    "end_index": index,
+                    "record_count": 1,
+                    "target_file": str(path),
+                    "encoding": "gb18030",
+                }
+            state = {
+                "version": 1,
+                "config_fingerprint": settings.fingerprint,
+                "queue": [],
+                "active": None,
+                "completed": completed,
+                "failures": {},
+                "merged": {},
+            }
+            result = merge_query(settings, state, "sample")
+            self.assertEqual(result["rows_written"], 2)
+            count, encoding, _ = inspect_csv(Path(result["output"]))
+            self.assertEqual(count, 2)
+            self.assertEqual(encoding, "utf-8-sig")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

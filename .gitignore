@@ -1,0 +1,10 @@
+config/config.json
+data/*.csv
+!data/commodity_codes.example.csv
+runtime/state.json
+runtime/archive/
+output/
+logs/
+__pycache__/
+*.pyc
+.DS_Store

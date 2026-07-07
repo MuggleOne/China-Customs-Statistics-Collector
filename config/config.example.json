@@ -1,0 +1,31 @@
+{
+  "base_url": "http://stats.customs.gov.cn/queryData/queryDataList?pageNum=1&codeLength=8&currentStartTime=202409&currentEndTime=202603&currentDateBySource=202603&selectTableState=2&orderType=CODE%20ASC%20DEFAULT&iEType=1&currencyType=usd&year=2018&startMonth=1&endMonth=12&monthFlag=&unitFlag=false&unitFlag1=false&outerField1=CODE_TS&outerField2=ORIGIN_COUNTRY&outerField3=TRADE_MODE&outerField4=TRADE_CO_PORT&outerValue1=&outerValue2=&outerValue3=&outerValue4=",
+  "commodity_csv": "../data/commodity_codes.example.csv",
+  "commodity_year": 2018,
+  "output_dir": "../output",
+  "state_file": "../runtime/state.json",
+  "download_dir": "~/Downloads",
+  "download_glob": "数据导出*.csv",
+  "click_script": "../src/applescript/click_named.applescript",
+  "click_method": "javascript",
+  "confirm_delay_seconds": 0.5,
+  "timeout_seconds": 60,
+  "download_timeout_seconds": 120,
+  "interval_seconds": 1.0,
+  "export_attempts": 2,
+  "max_records": 10000,
+  "deduplicate": false,
+  "queries": [
+    {
+      "name": "2018_import",
+      "direction": "import",
+      "year": 2018,
+      "start_month": 1,
+      "end_month": 12,
+      "code_length": 8,
+      "start_index": 1,
+      "end_index": 3,
+      "batch_size": 3
+    }
+  ]
+}

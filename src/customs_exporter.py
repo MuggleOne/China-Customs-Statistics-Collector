@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+"""Standalone China Customs page-export automation for macOS and Microsoft Edge."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
+
+
+STATE_VERSION = 1
+DIRECTIONS = {"import": "1", "export": "0"}
+COUNT_RE = re.compile(r"共查询到\s*([0-9,]+)\s*条数据")
+DEFAULT_DOWNLOAD_GLOB = "数据导出*.csv"
+CSV_ENCODINGS = ("gb18030", "utf-8-sig", "utf-8", "gbk")
+APPLESCRIPT_DIR = Path(__file__).with_name("applescript")
+NAVIGATE_SCRIPT = APPLESCRIPT_DIR / "navigate_edge.applescript"
+DOM_CLICK_SCRIPT = APPLESCRIPT_DIR / "click_dom.applescript"
+
+
+@dataclass(frozen=True)
+class Settings:
+    config_path: Path
+    base_url: str
+    output_dir: Path
+    state_file: Path
+    download_dir: Path
+    download_glob: str
+    click_script: Path
+    click_method: str
+    confirm_delay_seconds: float
+    timeout_seconds: float
+    download_timeout_seconds: float
+    interval_seconds: float
+    export_attempts: int
+    max_records: int
+    deduplicate: bool
+    commodity_codes: list[str]
+    queries: list[dict[str, Any]]
+    fingerprint: str
+
+
+def now_text() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def resolve_path(config_path: Path, value: str | Path) -> Path:
+    path = Path(value).expanduser()
+    return path if path.is_absolute() else (config_path.parent / path).resolve()
+
+
+def read_commodity_codes(path: Path, year: int | None = None) -> list[str]:
+    last_error: Exception | None = None
+    for encoding in CSV_ENCODINGS:
+        try:
+            with path.open("r", encoding=encoding, newline="") as handle:
+                reader = csv.DictReader(handle)
+                if not reader.fieldnames:
+                    raise ValueError("Commodity CSV has no header.")
+                code_columns = ("商品编码", "commodity_code", "code", "HS编码", "HS_CODE")
+                code_column = next((name for name in code_columns if name in reader.fieldnames), None)
+                if not code_column:
+                    raise ValueError(f"Commodity CSV needs one of these columns: {code_columns}")
+                codes: list[str] = []
+                seen: set[str] = set()
+                for row in reader:
+                    code = (row.get(code_column) or "").strip()
+                    row_year = (row.get("年份") or row.get("year") or "").strip()
+                    if not code or (year is not None and row_year and row_year != str(year)):
+                        continue
+                    if code not in seen:
+                        seen.add(code)
+                        codes.append(code)
+                if not codes:
+                    raise ValueError(f"No commodity codes found in {path}")
+                return codes
+        except (UnicodeDecodeError, csv.Error, ValueError) as error:
+            last_error = error
+    raise ValueError(f"Could not read commodity codes from {path}: {last_error}")
+
+
+def validate_base_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname != "stats.customs.gov.cn":
+        raise ValueError("base_url must point to http(s)://stats.customs.gov.cn")
+    if not parsed.path.startswith("/queryData/"):
+        raise ValueError("base_url must be a queryData result-page URL.")
+
+
+def load_settings(config_path: Path) -> Settings:
+    config_path = config_path.expanduser().resolve()
+    payload = read_json(config_path)
+    if not isinstance(payload, dict):
+        raise ValueError("Configuration must be a JSON object.")
+    base_url = str(payload.get("base_url") or "")
+    validate_base_url(base_url)
+
+    commodity_csv_value = payload.get("commodity_csv")
+    if not commodity_csv_value:
+        raise ValueError("commodity_csv is required.")
+    commodity_csv = resolve_path(config_path, commodity_csv_value)
+    commodity_year = payload.get("commodity_year")
+    commodity_codes = read_commodity_codes(
+        commodity_csv,
+        int(commodity_year) if commodity_year is not None else None,
+    )
+
+    queries = payload.get("queries")
+    if not isinstance(queries, list) or not queries:
+        raise ValueError("queries must be a non-empty list.")
+    names: set[str] = set()
+    normalized_queries: list[dict[str, Any]] = []
+    for raw in queries:
+        if not isinstance(raw, dict):
+            raise ValueError("Each query must be a JSON object.")
+        name = str(raw.get("name") or "").strip()
+        if not name or name in names:
+            raise ValueError(f"Query name is missing or duplicated: {name!r}")
+        names.add(name)
+        direction = str(raw.get("direction") or "")
+        if direction not in DIRECTIONS:
+            raise ValueError(f"Query {name}: direction must be import or export.")
+        start_index = int(raw.get("start_index", 1))
+        end_index = int(raw.get("end_index", len(commodity_codes)))
+        batch_size = int(raw.get("batch_size", 100))
+        if start_index < 1 or end_index < start_index or end_index > len(commodity_codes):
+            raise ValueError(f"Query {name}: invalid commodity index range {start_index}-{end_index}.")
+        if batch_size < 1:
+            raise ValueError(f"Query {name}: batch_size must be positive.")
+        normalized_queries.append(
+            {
+                "name": name,
+                "direction": direction,
+                "year": int(raw["year"]),
+                "start_month": int(raw.get("start_month", 1)),
+                "end_month": int(raw.get("end_month", 12)),
+                "code_length": int(raw.get("code_length", 8)),
+                "start_index": start_index,
+                "end_index": end_index,
+                "batch_size": batch_size,
+            }
+        )
+
+    fingerprint_payload = {
+        "base_url": base_url,
+        "commodity_codes": commodity_codes,
+        "queries": normalized_queries,
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    output_dir = resolve_path(config_path, payload.get("output_dir", "output"))
+    click_method = str(payload.get("click_method", "javascript"))
+    if click_method not in {"javascript", "accessibility"}:
+        raise ValueError("click_method must be javascript or accessibility.")
+    return Settings(
+        config_path=config_path,
+        base_url=base_url,
+        output_dir=output_dir,
+        state_file=resolve_path(config_path, payload.get("state_file", "state.json")),
+        download_dir=resolve_path(config_path, payload.get("download_dir", "~/Downloads")),
+        download_glob=str(payload.get("download_glob", DEFAULT_DOWNLOAD_GLOB)),
+        click_script=resolve_path(config_path, payload.get("click_script", "click_named.applescript")),
+        click_method=click_method,
+        confirm_delay_seconds=float(payload.get("confirm_delay_seconds", 0.5)),
+        timeout_seconds=float(payload.get("timeout_seconds", 60)),
+        download_timeout_seconds=float(payload.get("download_timeout_seconds", 120)),
+        interval_seconds=float(payload.get("interval_seconds", 1.0)),
+        export_attempts=int(payload.get("export_attempts", 2)),
+        max_records=int(payload.get("max_records", 10_000)),
+        deduplicate=bool(payload.get("deduplicate", False)),
+        commodity_codes=commodity_codes,
+        queries=normalized_queries,
+        fingerprint=fingerprint,
+    )
+
+
+def build_query_url(base_url: str, query: dict[str, Any], codes: Iterable[str]) -> str:
+    parsed = urlparse(base_url)
+    pairs = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key != "pageSize"
+    ]
+    replacements = {
+        "pageNum": "1",
+        "iEType": DIRECTIONS[str(query["direction"])],
+        "year": str(query["year"]),
+        "startMonth": str(query["start_month"]),
+        "endMonth": str(query["end_month"]),
+        "codeLength": str(query["code_length"]),
+        "outerValue1": ",".join(codes),
+    }
+    seen: set[str] = set()
+    updated: list[tuple[str, str]] = []
+    for key, value in pairs:
+        if key in replacements:
+            updated.append((key, replacements[key]))
+            seen.add(key)
+        else:
+            updated.append((key, value))
+    for key, value in replacements.items():
+        if key not in seen:
+            updated.append((key, value))
+    query_string = urlencode(updated, doseq=True, quote_via=quote)
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", query_string, ""))
+
+
+def task_id(query_name: str, start_index: int, end_index: int, codes: list[str]) -> str:
+    digest = hashlib.sha1(
+        f"{query_name}|{start_index}|{end_index}|{','.join(codes)}".encode("utf-8")
+    ).hexdigest()[:10]
+    return f"{query_name}-{start_index}-{end_index}-{digest}"
+
+
+def new_task(query: dict[str, Any], codes: list[str], start_index: int, end_index: int) -> dict[str, Any]:
+    return {
+        "task_id": task_id(str(query["name"]), start_index, end_index, codes),
+        "query_name": query["name"],
+        "start_index": start_index,
+        "end_index": end_index,
+        "first_code": codes[0],
+        "last_code": codes[-1],
+        "codes": codes,
+    }
+
+
+def initialize_state(settings: Settings) -> dict[str, Any]:
+    queue: list[dict[str, Any]] = []
+    for query in settings.queries:
+        batch_size = int(query["batch_size"])
+        for start in range(int(query["start_index"]), int(query["end_index"]) + 1, batch_size):
+            end = min(int(query["end_index"]), start + batch_size - 1)
+            codes = settings.commodity_codes[start - 1 : end]
+            queue.append(new_task(query, codes, start, end))
+    return {
+        "version": STATE_VERSION,
+        "config_fingerprint": settings.fingerprint,
+        "created_at": now_text(),
+        "updated_at": now_text(),
+        "queue": queue,
+        "active": None,
+        "completed": {},
+        "failures": {},
+        "merged": {},
+    }
+
+
+def load_state(settings: Settings) -> dict[str, Any]:
+    if not settings.state_file.exists():
+        state = initialize_state(settings)
+        write_json(settings.state_file, state)
+        return state
+    state = read_json(settings.state_file)
+    if state.get("version") != STATE_VERSION:
+        raise ValueError("Unsupported state version. Archive the old state file and retry.")
+    if state.get("config_fingerprint") != settings.fingerprint:
+        raise ValueError(
+            "Configuration or commodity codes changed. Archive/delete the state file before rerunning."
+        )
+    return state
+
+
+def save_state(settings: Settings, state: dict[str, Any]) -> None:
+    state["updated_at"] = now_text()
+    write_json(settings.state_file, state)
+
+
+def run(command: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, input=input_text, text=True, check=True, capture_output=True)
+
+
+def edge_events(*scripts: str) -> None:
+    command = ["osascript"]
+    for script in scripts:
+        command.extend(["-e", script])
+    run(command)
+
+
+def open_url(url: str) -> None:
+    if not NAVIGATE_SCRIPT.is_file():
+        raise FileNotFoundError(f"Edge navigation helper not found: {NAVIGATE_SCRIPT}")
+    run(["osascript", str(NAVIGATE_SCRIPT), url])
+
+
+def copy_page_text() -> str:
+    edge_events(
+        'tell application "Microsoft Edge" to activate',
+        'tell application "System Events" to keystroke "a" using command down',
+        'tell application "System Events" to keystroke "c" using command down',
+    )
+    return run(["pbpaste"]).stdout
+
+
+def parse_count(text: str) -> int | None:
+    match = COUNT_RE.search(text)
+    return int(match.group(1).replace(",", "")) if match else None
+
+
+def wait_for_page(task: dict[str, Any], timeout: float, interval: float) -> int:
+    deadline = time.monotonic() + timeout
+    last_text = ""
+    while time.monotonic() < deadline:
+        time.sleep(interval)
+        last_text = copy_page_text()
+        count = parse_count(last_text)
+        if count is not None and (count == 0 or str(task["first_code"]) in last_text):
+            return count
+    snippet = " ".join(last_text[:600].split())
+    raise TimeoutError(
+        "No usable result page appeared. Refresh the human verification in Edge and retry. "
+        f"Last text: {snippet}"
+    )
+
+
+def click_named(click_script: Path, target_name: str) -> bool:
+    try:
+        run(["osascript", str(click_script), target_name])
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+def click_dom(target_name: str) -> bool:
+    if not DOM_CLICK_SCRIPT.is_file():
+        raise FileNotFoundError(f"DOM click helper not found: {DOM_CLICK_SCRIPT}")
+    try:
+        result = run(["osascript", str(DOM_CLICK_SCRIPT), target_name])
+    except subprocess.CalledProcessError as error:
+        message = (error.stderr or error.stdout or str(error)).strip()
+        raise RuntimeError(
+            "Edge refused JavaScript button automation. Enable Edge menu: "
+            "View/查看 -> Developer/开发人员 -> Allow JavaScript from Apple Events/允许 Apple 事件中的 JavaScript. "
+            f"Details: {message}"
+        ) from error
+    return result.stdout.strip() == "CLICKED"
+
+
+def press_return() -> None:
+    edge_events(
+        'tell application "Microsoft Edge" to activate',
+        'tell application "System Events" to key code 36',
+    )
+
+
+def trigger_export(settings: Settings) -> None:
+    if settings.click_method == "javascript":
+        if not click_dom("导出数据"):
+            raise RuntimeError("Visible DOM control not found: 导出数据")
+        time.sleep(settings.confirm_delay_seconds)
+        if not click_dom("确定"):
+            raise RuntimeError("Visible DOM control not found: 确定")
+        return
+
+    click_script = settings.click_script
+    for _ in range(5):
+        if click_named(click_script, "导出数据"):
+            break
+        time.sleep(0.2)
+    else:
+        raise RuntimeError("Could not click 导出数据.")
+    for _ in range(20):
+        time.sleep(0.1)
+        if click_named(click_script, "确定"):
+            return
+        press_return()
+    print("WARN: confirmation button was not found; Return fallback was used.", flush=True)
+
+
+def snapshot_downloads(download_dir: Path, pattern: str) -> dict[str, float]:
+    return {path.name: path.stat().st_mtime for path in download_dir.glob(pattern) if path.is_file()}
+
+
+def stable_file(path: Path, delay: float = 0.3) -> bool:
+    if not path.is_file():
+        return False
+    size = path.stat().st_size
+    time.sleep(delay)
+    return path.is_file() and size > 0 and path.stat().st_size == size
+
+
+def wait_for_download(
+    download_dir: Path,
+    pattern: str,
+    before: dict[str, float],
+    clicked_at: float,
+    timeout: float,
+    interval: float,
+) -> Path:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        candidates: list[Path] = []
+        for path in download_dir.glob(pattern):
+            if not path.is_file() or path.suffix.lower() != ".csv":
+                continue
+            modified = path.stat().st_mtime
+            if (path.name not in before or modified > before[path.name]) and modified >= clicked_at - 5:
+                candidates.append(path)
+        if candidates:
+            newest = max(candidates, key=lambda path: path.stat().st_mtime)
+            if stable_file(newest):
+                return newest
+        time.sleep(interval)
+    raise TimeoutError(f"No new CSV matching {pattern!r} appeared in {download_dir}.")
+
+
+def inspect_csv(path: Path) -> tuple[int, str, list[str]]:
+    last_error: Exception | None = None
+    for encoding in CSV_ENCODINGS:
+        try:
+            with path.open("r", encoding=encoding, newline="") as handle:
+                reader = csv.reader(handle)
+                header = next(reader)
+                if header and header[-1] == "":
+                    header = header[:-1]
+                if len(header) < 2:
+                    raise ValueError("CSV header has fewer than two columns.")
+                count = sum(1 for row in reader if any(cell.strip() for cell in row))
+                return count, encoding, header
+        except (UnicodeDecodeError, csv.Error, ValueError, StopIteration) as error:
+            last_error = error
+    raise ValueError(f"Could not read {path}: {last_error}")
+
+
+def preserve_existing(path: Path, archive_dir: Path | None = None) -> None:
+    if path.exists():
+        archive_dir = archive_dir or path.parent
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        backup = archive_dir / f"{path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+        path.replace(backup)
+
+
+def query_by_name(settings: Settings, name: str) -> dict[str, Any]:
+    return next(query for query in settings.queries if query["name"] == name)
+
+
+def split_front_task(settings: Settings, state: dict[str, Any], task: dict[str, Any]) -> None:
+    codes = list(task["codes"])
+    if len(codes) < 2:
+        raise RuntimeError(
+            f"A single commodity code {codes[0]} exceeds {settings.max_records} records. "
+            "Split the query by month or another field."
+        )
+    middle = len(codes) // 2
+    left_codes, right_codes = codes[:middle], codes[middle:]
+    left_end = int(task["start_index"]) + len(left_codes) - 1
+    query = query_by_name(settings, str(task["query_name"]))
+    children = [
+        new_task(query, left_codes, int(task["start_index"]), left_end),
+        new_task(query, right_codes, left_end + 1, int(task["end_index"])),
+    ]
+    state["queue"] = [*children, *state["queue"][1:]]
+    state["active"] = None
+    save_state(settings, state)
+    print(
+        f"SPLIT {task['task_id']} -> {children[0]['start_index']}-{children[0]['end_index']} "
+        f"and {children[1]['start_index']}-{children[1]['end_index']}",
+        flush=True,
+    )
+
+
+def export_task(settings: Settings, state: dict[str, Any], task: dict[str, Any]) -> None:
+    query = query_by_name(settings, str(task["query_name"]))
+    url = build_query_url(settings.base_url, query, task["codes"])
+    print(
+        f"OPEN {task['task_id']} codes={len(task['codes'])} "
+        f"range={task['start_index']}-{task['end_index']}",
+        flush=True,
+    )
+    state["active"] = {"task_id": task["task_id"], "phase": "opening", "updated_at": now_text()}
+    save_state(settings, state)
+    open_url(url)
+    record_count = wait_for_page(task, settings.timeout_seconds, settings.interval_seconds)
+    print(f"COUNT {task['task_id']} rows={record_count}", flush=True)
+    state["active"] = {
+        "task_id": task["task_id"],
+        "phase": "page_loaded",
+        "record_count": record_count,
+        "updated_at": now_text(),
+    }
+    save_state(settings, state)
+    if record_count > settings.max_records:
+        split_front_task(settings, state, task)
+        return
+
+    if record_count == 0:
+        state["completed"][task["task_id"]] = {
+            **{
+                key: task[key]
+                for key in ("task_id", "query_name", "start_index", "end_index", "first_code", "last_code")
+            },
+            "record_count": 0,
+            "target_file": None,
+            "encoding": None,
+            "downloaded_at": now_text(),
+            "url": url,
+        }
+        state["queue"] = state["queue"][1:]
+        state["active"] = None
+        save_state(settings, state)
+        print(f"DONE {task['task_id']} rows=0 (no export needed)", flush=True)
+        return
+
+    raw_dir = settings.output_dir / "raw" / str(task["query_name"])
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    target = raw_dir / f"{task['task_id']}.csv"
+    downloaded: Path | None = None
+    last_error: Exception | None = None
+    for attempt in range(1, settings.export_attempts + 1):
+        before = snapshot_downloads(settings.download_dir, settings.download_glob)
+        clicked_at = time.time()
+        state["active"] = {
+            "task_id": task["task_id"],
+            "phase": "exporting",
+            "record_count": record_count,
+            "attempt": attempt,
+            "updated_at": now_text(),
+        }
+        save_state(settings, state)
+        print(f"EXPORT {task['task_id']} attempt={attempt}/{settings.export_attempts}", flush=True)
+        try:
+            trigger_export(settings)
+            downloaded = wait_for_download(
+                settings.download_dir,
+                settings.download_glob,
+                before,
+                clicked_at,
+                settings.download_timeout_seconds,
+                settings.interval_seconds,
+            )
+            break
+        except (RuntimeError, TimeoutError, subprocess.CalledProcessError) as error:
+            last_error = error
+            if attempt < settings.export_attempts:
+                open_url(url)
+                wait_for_page(task, settings.timeout_seconds, settings.interval_seconds)
+    if downloaded is None:
+        raise RuntimeError(f"Export failed after retries: {last_error}")
+
+    actual_count, encoding, header = inspect_csv(downloaded)
+    preserve_existing(
+        target,
+        settings.output_dir / "archive" / "raw" / str(task["query_name"]),
+    )
+    shutil.copy2(downloaded, target)
+    if actual_count != record_count:
+        invalid = target.with_suffix(".csv.invalid")
+        target.replace(invalid)
+        raise ValueError(
+            f"Row mismatch for {task['task_id']}: page={record_count}, csv={actual_count}; "
+            f"preserved as {invalid}"
+        )
+
+    receipt = {
+        **{key: task[key] for key in ("task_id", "query_name", "start_index", "end_index", "first_code", "last_code")},
+        "record_count": record_count,
+        "raw_download": downloaded.name,
+        "target_file": str(target),
+        "encoding": encoding,
+        "columns": len(header),
+        "downloaded_at": now_text(),
+        "url": url,
+    }
+    state["completed"][task["task_id"]] = receipt
+    state["failures"].pop(task["task_id"], None)
+    state["queue"] = state["queue"][1:]
+    state["active"] = None
+    save_state(settings, state)
+    print(f"DONE {task['task_id']} rows={actual_count} file={target}", flush=True)
+
+
+def merge_query(settings: Settings, state: dict[str, Any], query_name: str) -> dict[str, Any]:
+    receipts = sorted(
+        (
+            item
+            for item in state["completed"].values()
+            if item["query_name"] == query_name and item.get("target_file")
+        ),
+        key=lambda item: (int(item["start_index"]), int(item["end_index"])),
+    )
+    pending = [item for item in state["queue"] if item["query_name"] == query_name]
+    if pending:
+        raise RuntimeError(f"Query {query_name} still has {len(pending)} pending task(s).")
+    final_dir = settings.output_dir / "final"
+    final_dir.mkdir(parents=True, exist_ok=True)
+    output = final_dir / f"{query_name}.csv"
+    temporary = output.with_suffix(".csv.tmp")
+    header_out: list[str] | None = None
+    rows_written = 0
+    duplicates = 0
+    seen: set[tuple[str, ...]] = set()
+    with temporary.open("w", encoding="utf-8-sig", newline="") as output_handle:
+        writer = csv.writer(output_handle)
+        for receipt in receipts:
+            path = Path(receipt["target_file"])
+            encoding = str(receipt["encoding"])
+            with path.open("r", encoding=encoding, newline="") as input_handle:
+                reader = csv.reader(input_handle)
+                header = next(reader)
+                if header and header[-1] == "":
+                    header = header[:-1]
+                if header_out is None:
+                    header_out = header
+                    writer.writerow(header_out)
+                elif header != header_out:
+                    raise ValueError(f"Header mismatch in {path}")
+                for row in reader:
+                    if not any(cell.strip() for cell in row):
+                        continue
+                    if row and row[-1] == "":
+                        row = row[:-1]
+                    if len(row) != len(header_out):
+                        raise ValueError(f"Bad column count in {path}: {len(row)} vs {len(header_out)}")
+                    key = tuple(row)
+                    if settings.deduplicate and key in seen:
+                        duplicates += 1
+                        continue
+                    seen.add(key)
+                    writer.writerow(row)
+                    rows_written += 1
+    preserve_existing(output, settings.output_dir / "archive" / "final")
+    temporary.replace(output)
+    expected = sum(
+        int(item["record_count"])
+        for item in state["completed"].values()
+        if item["query_name"] == query_name
+    )
+    if not settings.deduplicate and rows_written != expected:
+        raise ValueError(f"Merged row mismatch for {query_name}: expected={expected}, actual={rows_written}")
+    result = {
+        "query_name": query_name,
+        "output": str(output),
+        "source_files": len(receipts),
+        "source_rows": expected,
+        "rows_written": rows_written,
+        "duplicates_skipped": duplicates,
+        "merged_at": now_text(),
+    }
+    state["merged"][query_name] = result
+    save_state(settings, state)
+    print(f"MERGED {query_name} rows={rows_written} file={output}", flush=True)
+    return result
+
+
+def command_dry_run(settings: Settings, args: argparse.Namespace) -> int:
+    state = initialize_state(settings)
+    print(f"queries={len(settings.queries)} tasks={len(state['queue'])} codes={len(settings.commodity_codes)}")
+    for task in state["queue"][: args.show]:
+        query = query_by_name(settings, task["query_name"])
+        print(f"\n[{task['task_id']}]\n{build_query_url(settings.base_url, query, task['codes'])}")
+    return 0
+
+
+def command_run(settings: Settings, args: argparse.Namespace) -> int:
+    if sys.platform != "darwin":
+        raise RuntimeError("UI export mode currently requires macOS.")
+    if not settings.click_script.is_file():
+        raise FileNotFoundError(settings.click_script)
+    if not settings.download_dir.is_dir():
+        raise FileNotFoundError(settings.download_dir)
+    state = load_state(settings)
+    processed = 0
+    while state["queue"] and (args.limit is None or processed < args.limit):
+        task = state["queue"][0]
+        try:
+            before_completed = len(state["completed"])
+            export_task(settings, state, task)
+            if len(state["completed"]) > before_completed:
+                processed += 1
+        except KeyboardInterrupt:
+            print("Interrupted; state was preserved.", flush=True)
+            return 130
+        except Exception as error:
+            state["failures"][task["task_id"]] = {
+                "error": str(error),
+                "failed_at": now_text(),
+            }
+            state["active"] = {
+                "task_id": task["task_id"],
+                "phase": "failed",
+                "error": str(error),
+                "updated_at": now_text(),
+            }
+            save_state(settings, state)
+            raise
+
+    if not state["queue"]:
+        for query in settings.queries:
+            merge_query(settings, state, str(query["name"]))
+    command_status(settings, args)
+    return 0
+
+
+def command_merge(settings: Settings, args: argparse.Namespace) -> int:
+    state = load_state(settings)
+    names = [args.query] if args.query else [str(query["name"]) for query in settings.queries]
+    for name in names:
+        merge_query(settings, state, name)
+    return 0
+
+
+def command_status(settings: Settings, args: argparse.Namespace) -> int:
+    if not settings.state_file.exists():
+        print("status=not_started")
+        return 0
+    state = read_json(settings.state_file)
+    print(f"state={settings.state_file}")
+    print(f"updated_at={state.get('updated_at', '')}")
+    print(f"pending={len(state.get('queue', []))}")
+    print(f"completed={len(state.get('completed', {}))}")
+    print(f"failures={len(state.get('failures', {}))}")
+    active = state.get("active")
+    if active:
+        print(f"active={active.get('task_id')} phase={active.get('phase')}")
+    for name, result in state.get("merged", {}).items():
+        print(f"merged[{name}]={result.get('rows_written')} rows -> {result.get('output')}")
+    failures = list(state.get("failures", {}).items())
+    for task, failure in failures[-5:]:
+        print(f"failure[{task}]={failure.get('error')}")
+    return 0
+
+
+def command_reset(settings: Settings, args: argparse.Namespace) -> int:
+    if not settings.state_file.exists():
+        print("No state file exists.")
+        return 0
+    archive_dir = settings.state_file.parent / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    backup = archive_dir / (
+        settings.state_file.name + f".bak-{time.strftime('%Y%m%d-%H%M%S')}"
+    )
+    settings.state_file.replace(backup)
+    print(f"Archived state to {backup}")
+    return 0
+
+
+def command_doctor(settings: Settings, args: argparse.Namespace) -> int:
+    checks = {
+        "platform_is_macos": sys.platform == "darwin",
+        "edge_installed": Path("/Applications/Microsoft Edge.app").exists(),
+        "download_dir_exists": settings.download_dir.is_dir(),
+        "click_script_exists": settings.click_script.is_file(),
+        "navigate_script_exists": NAVIGATE_SCRIPT.is_file(),
+        "dom_click_script_exists": DOM_CLICK_SCRIPT.is_file(),
+        "osascript_available": shutil.which("osascript") is not None,
+        "pbcopy_available": shutil.which("pbcopy") is not None,
+        "pbpaste_available": shutil.which("pbpaste") is not None,
+        "queries_configured": bool(settings.queries),
+        "commodity_codes_loaded": bool(settings.commodity_codes),
+    }
+    for name, passed in checks.items():
+        print(f"{'OK' if passed else 'FAIL'} {name}")
+    print(f"codes={len(settings.commodity_codes)} queries={len(settings.queries)}")
+    if not all(checks.values()):
+        return 1
+    print("NOTE accessibility permission must be confirmed during the first real run.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("config/config.json"))
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    dry = subparsers.add_parser("dry-run", help="Build URLs without opening Edge.")
+    dry.add_argument("--show", type=int, default=3)
+    dry.set_defaults(func=command_dry_run)
+    run_parser = subparsers.add_parser("run", help="Run or resume page-button exports.")
+    run_parser.add_argument("--limit", type=int)
+    run_parser.set_defaults(func=command_run)
+    status = subparsers.add_parser("status", help="Show persisted progress.")
+    status.set_defaults(func=command_status)
+    doctor = subparsers.add_parser("doctor", help="Check local runtime prerequisites.")
+    doctor.set_defaults(func=command_doctor)
+    merge = subparsers.add_parser("merge", help="Merge completed raw CSV files.")
+    merge.add_argument("--query")
+    merge.set_defaults(func=command_merge)
+    reset = subparsers.add_parser("reset", help="Archive state so a job can start over.")
+    reset.set_defaults(func=command_reset)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        settings = load_settings(args.config)
+        return int(args.func(settings, args))
+    except Exception as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
