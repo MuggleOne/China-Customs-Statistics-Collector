@@ -12,8 +12,12 @@ from src.customs_exporter import (
     initialize_state,
     inspect_csv,
     load_settings,
+    load_state,
     merge_query,
+    new_task,
     parse_count,
+    query_for_task,
+    split_front_task,
 )
 
 
@@ -80,6 +84,104 @@ class CustomsExporterTests(unittest.TestCase):
             self.assertEqual(len(state["queue"]), 2)
             self.assertEqual(state["queue"][0]["codes"], ["01012100", "01012900"])
             self.assertEqual(state["queue"][1]["codes"], ["01013010"])
+            self.assertEqual(
+                (state["queue"][0]["start_month"], state["queue"][0]["end_month"]),
+                (2, 3),
+            )
+
+    def test_single_code_over_limit_splits_by_month(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            settings = self.make_settings(Path(temporary))
+            query = settings.queries[0]
+            task = new_task(query, ["01012100"], 1, 1, start_month=1, end_month=12)
+            state = {
+                "version": 1,
+                "config_fingerprint": settings.fingerprint,
+                "queue": [task],
+                "active": {"task_id": task["task_id"], "phase": "page_loaded"},
+                "completed": {},
+                "failures": {task["task_id"]: {"error": "over limit"}},
+                "merged": {},
+            }
+            split_front_task(settings, state, task)
+            self.assertEqual(len(state["queue"]), 2)
+            self.assertEqual(
+                [
+                    (child["start_month"], child["end_month"], child["codes"])
+                    for child in state["queue"]
+                ],
+                [(1, 6, ["01012100"]), (7, 12, ["01012100"])],
+            )
+            self.assertNotEqual(state["queue"][0]["task_id"], state["queue"][1]["task_id"])
+            self.assertNotIn(task["task_id"], state["failures"])
+
+            effective = query_for_task(query, state["queue"][0])
+            url = build_query_url(settings.base_url, effective, state["queue"][0]["codes"])
+            params = parse_qs(urlparse(url).query, keep_blank_values=True)
+            self.assertEqual(params["startMonth"], ["1"])
+            self.assertEqual(params["endMonth"], ["6"])
+
+    def test_single_code_single_month_cannot_split_further(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            settings = self.make_settings(Path(temporary))
+            query = settings.queries[0]
+            task = new_task(query, ["01012100"], 1, 1, start_month=2, end_month=2)
+            state = {
+                "queue": [task],
+                "active": None,
+                "completed": {},
+                "failures": {},
+                "merged": {},
+            }
+            with self.assertRaisesRegex(RuntimeError, "still exceeds"):
+                split_front_task(settings, state, task)
+
+    def test_load_state_migrates_legacy_month_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            settings = self.make_settings(Path(temporary))
+            legacy_task = {
+                "task_id": "legacy-task",
+                "query_name": "sample",
+                "start_index": 1,
+                "end_index": 1,
+                "first_code": "01012100",
+                "last_code": "01012100",
+                "codes": ["01012100"],
+            }
+            legacy_receipt = {
+                "task_id": "legacy-completed",
+                "query_name": "sample",
+                "start_index": 2,
+                "end_index": 2,
+                "record_count": 0,
+                "target_file": None,
+            }
+            settings.state_file.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "config_fingerprint": settings.fingerprint,
+                        "queue": [legacy_task],
+                        "active": None,
+                        "completed": {"legacy-completed": legacy_receipt},
+                        "failures": {},
+                        "merged": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            migrated = load_state(settings)
+            self.assertEqual(
+                (migrated["queue"][0]["start_month"], migrated["queue"][0]["end_month"]),
+                (2, 3),
+            )
+            self.assertEqual(
+                (
+                    migrated["completed"]["legacy-completed"]["start_month"],
+                    migrated["completed"]["legacy-completed"]["end_month"],
+                ),
+                (2, 3),
+            )
 
     def test_parse_count(self) -> None:
         self.assertEqual(parse_count("共查询到 9,876 条数据"), 9876)

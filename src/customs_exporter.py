@@ -142,6 +142,13 @@ def load_settings(config_path: Path) -> Settings:
         direction = str(raw.get("direction") or "")
         if direction not in DIRECTIONS:
             raise ValueError(f"Query {name}: direction must be import or export.")
+        start_month = int(raw.get("start_month", 1))
+        end_month = int(raw.get("end_month", 12))
+        if not 1 <= start_month <= end_month <= 12:
+            raise ValueError(
+                f"Query {name}: invalid month range {start_month}-{end_month}; "
+                "expected 1 <= start_month <= end_month <= 12."
+            )
         start_index = int(raw.get("start_index", 1))
         end_index = int(raw.get("end_index", len(commodity_codes)))
         batch_size = int(raw.get("batch_size", 100))
@@ -154,8 +161,8 @@ def load_settings(config_path: Path) -> Settings:
                 "name": name,
                 "direction": direction,
                 "year": int(raw["year"]),
-                "start_month": int(raw.get("start_month", 1)),
-                "end_month": int(raw.get("end_month", 12)),
+                "start_month": start_month,
+                "end_month": end_month,
                 "code_length": int(raw.get("code_length", 8)),
                 "start_index": start_index,
                 "end_index": end_index,
@@ -228,19 +235,51 @@ def build_query_url(base_url: str, query: dict[str, Any], codes: Iterable[str]) 
     return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", query_string, ""))
 
 
-def task_id(query_name: str, start_index: int, end_index: int, codes: list[str]) -> str:
+def task_id(
+    query_name: str,
+    start_index: int,
+    end_index: int,
+    codes: list[str],
+    start_month: int,
+    end_month: int,
+) -> str:
     digest = hashlib.sha1(
-        f"{query_name}|{start_index}|{end_index}|{','.join(codes)}".encode("utf-8")
+        (
+            f"{query_name}|{start_index}|{end_index}|"
+            f"{start_month}|{end_month}|{','.join(codes)}"
+        ).encode("utf-8")
     ).hexdigest()[:10]
-    return f"{query_name}-{start_index}-{end_index}-{digest}"
+    return (
+        f"{query_name}-{start_index}-{end_index}-"
+        f"m{start_month:02d}-{end_month:02d}-{digest}"
+    )
 
 
-def new_task(query: dict[str, Any], codes: list[str], start_index: int, end_index: int) -> dict[str, Any]:
+def new_task(
+    query: dict[str, Any],
+    codes: list[str],
+    start_index: int,
+    end_index: int,
+    *,
+    start_month: int | None = None,
+    end_month: int | None = None,
+) -> dict[str, Any]:
+    start_month = int(query["start_month"] if start_month is None else start_month)
+    end_month = int(query["end_month"] if end_month is None else end_month)
     return {
-        "task_id": task_id(str(query["name"]), start_index, end_index, codes),
+        "task_id": task_id(
+            str(query["name"]),
+            start_index,
+            end_index,
+            codes,
+            start_month,
+            end_month,
+        ),
         "query_name": query["name"],
         "start_index": start_index,
         "end_index": end_index,
+        "start_month": start_month,
+        "end_month": end_month,
         "first_code": codes[0],
         "last_code": codes[-1],
         "codes": codes,
@@ -280,6 +319,25 @@ def load_state(settings: Settings) -> dict[str, Any]:
         raise ValueError(
             "Configuration or commodity codes changed. Archive/delete the state file before rerunning."
         )
+    migrated = False
+    for task in state.get("queue", []):
+        query = query_by_name(settings, str(task["query_name"]))
+        if "start_month" not in task:
+            task["start_month"] = int(query["start_month"])
+            migrated = True
+        if "end_month" not in task:
+            task["end_month"] = int(query["end_month"])
+            migrated = True
+    for receipt in state.get("completed", {}).values():
+        query = query_by_name(settings, str(receipt["query_name"]))
+        if "start_month" not in receipt:
+            receipt["start_month"] = int(query["start_month"])
+            migrated = True
+        if "end_month" not in receipt:
+            receipt["end_month"] = int(query["end_month"])
+            migrated = True
+    if migrated:
+        save_state(settings, state)
     return state
 
 
@@ -456,37 +514,93 @@ def query_by_name(settings: Settings, name: str) -> dict[str, Any]:
     return next(query for query in settings.queries if query["name"] == name)
 
 
+def query_for_task(query: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
+    effective = dict(query)
+    effective["start_month"] = int(task.get("start_month", query["start_month"]))
+    effective["end_month"] = int(task.get("end_month", query["end_month"]))
+    return effective
+
+
 def split_front_task(settings: Settings, state: dict[str, Any], task: dict[str, Any]) -> None:
     codes = list(task["codes"])
-    if len(codes) < 2:
-        raise RuntimeError(
-            f"A single commodity code {codes[0]} exceeds {settings.max_records} records. "
-            "Split the query by month or another field."
-        )
-    middle = len(codes) // 2
-    left_codes, right_codes = codes[:middle], codes[middle:]
-    left_end = int(task["start_index"]) + len(left_codes) - 1
     query = query_by_name(settings, str(task["query_name"]))
-    children = [
-        new_task(query, left_codes, int(task["start_index"]), left_end),
-        new_task(query, right_codes, left_end + 1, int(task["end_index"])),
-    ]
+    start_month = int(task.get("start_month", query["start_month"]))
+    end_month = int(task.get("end_month", query["end_month"]))
+
+    if len(codes) >= 2:
+        middle = len(codes) // 2
+        left_codes, right_codes = codes[:middle], codes[middle:]
+        left_end = int(task["start_index"]) + len(left_codes) - 1
+        children = [
+            new_task(
+                query,
+                left_codes,
+                int(task["start_index"]),
+                left_end,
+                start_month=start_month,
+                end_month=end_month,
+            ),
+            new_task(
+                query,
+                right_codes,
+                left_end + 1,
+                int(task["end_index"]),
+                start_month=start_month,
+                end_month=end_month,
+            ),
+        ]
+        split_description = (
+            f"codes {children[0]['start_index']}-{children[0]['end_index']} and "
+            f"{children[1]['start_index']}-{children[1]['end_index']}"
+        )
+    elif start_month < end_month:
+        middle_month = (start_month + end_month) // 2
+        children = [
+            new_task(
+                query,
+                codes,
+                int(task["start_index"]),
+                int(task["end_index"]),
+                start_month=start_month,
+                end_month=middle_month,
+            ),
+            new_task(
+                query,
+                codes,
+                int(task["start_index"]),
+                int(task["end_index"]),
+                start_month=middle_month + 1,
+                end_month=end_month,
+            ),
+        ]
+        split_description = (
+            f"months {start_month:02d}-{middle_month:02d} and "
+            f"{middle_month + 1:02d}-{end_month:02d}"
+        )
+    else:
+        raise RuntimeError(
+            f"A single commodity code {codes[0]} in {start_month:02d}/{query['year']} "
+            f"still exceeds {settings.max_records} records. Split by another field."
+        )
+
     state["queue"] = [*children, *state["queue"][1:]]
     state["active"] = None
+    state["failures"].pop(str(task["task_id"]), None)
     save_state(settings, state)
     print(
-        f"SPLIT {task['task_id']} -> {children[0]['start_index']}-{children[0]['end_index']} "
-        f"and {children[1]['start_index']}-{children[1]['end_index']}",
+        f"SPLIT {task['task_id']} -> {split_description}",
         flush=True,
     )
 
 
 def export_task(settings: Settings, state: dict[str, Any], task: dict[str, Any]) -> None:
     query = query_by_name(settings, str(task["query_name"]))
-    url = build_query_url(settings.base_url, query, task["codes"])
+    effective_query = query_for_task(query, task)
+    url = build_query_url(settings.base_url, effective_query, task["codes"])
     print(
         f"OPEN {task['task_id']} codes={len(task['codes'])} "
-        f"range={task['start_index']}-{task['end_index']}",
+        f"range={task['start_index']}-{task['end_index']} "
+        f"months={effective_query['start_month']:02d}-{effective_query['end_month']:02d}",
         flush=True,
     )
     state["active"] = {"task_id": task["task_id"], "phase": "opening", "updated_at": now_text()}
@@ -509,7 +623,16 @@ def export_task(settings: Settings, state: dict[str, Any], task: dict[str, Any])
         state["completed"][task["task_id"]] = {
             **{
                 key: task[key]
-                for key in ("task_id", "query_name", "start_index", "end_index", "first_code", "last_code")
+                for key in (
+                    "task_id",
+                    "query_name",
+                    "start_index",
+                    "end_index",
+                    "start_month",
+                    "end_month",
+                    "first_code",
+                    "last_code",
+                )
             },
             "record_count": 0,
             "target_file": None,
@@ -574,7 +697,19 @@ def export_task(settings: Settings, state: dict[str, Any], task: dict[str, Any])
         )
 
     receipt = {
-        **{key: task[key] for key in ("task_id", "query_name", "start_index", "end_index", "first_code", "last_code")},
+        **{
+            key: task[key]
+            for key in (
+                "task_id",
+                "query_name",
+                "start_index",
+                "end_index",
+                "start_month",
+                "end_month",
+                "first_code",
+                "last_code",
+            )
+        },
         "record_count": record_count,
         "raw_download": downloaded.name,
         "target_file": str(target),
@@ -592,13 +727,19 @@ def export_task(settings: Settings, state: dict[str, Any], task: dict[str, Any])
 
 
 def merge_query(settings: Settings, state: dict[str, Any], query_name: str) -> dict[str, Any]:
+    query = query_by_name(settings, query_name)
     receipts = sorted(
         (
             item
             for item in state["completed"].values()
             if item["query_name"] == query_name and item.get("target_file")
         ),
-        key=lambda item: (int(item["start_index"]), int(item["end_index"])),
+        key=lambda item: (
+            int(item["start_index"]),
+            int(item.get("start_month", query["start_month"])),
+            int(item.get("end_month", query["end_month"])),
+            int(item["end_index"]),
+        ),
     )
     pending = [item for item in state["queue"] if item["query_name"] == query_name]
     if pending:
@@ -669,7 +810,11 @@ def command_dry_run(settings: Settings, args: argparse.Namespace) -> int:
     print(f"queries={len(settings.queries)} tasks={len(state['queue'])} codes={len(settings.commodity_codes)}")
     for task in state["queue"][: args.show]:
         query = query_by_name(settings, task["query_name"])
-        print(f"\n[{task['task_id']}]\n{build_query_url(settings.base_url, query, task['codes'])}")
+        effective_query = query_for_task(query, task)
+        print(
+            f"\n[{task['task_id']}]\n"
+            f"{build_query_url(settings.base_url, effective_query, task['codes'])}"
+        )
     return 0
 
 
