@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Aggregated partial-period export rows during final merge so split month ranges match the annual result-page row count.
+- Allowed final merging when some source CSV files contain an optional `备注` column, preserving its values and filling missing values with blanks.
 - Prevented a stale result page from a previous month range from being accepted as the current task.
 - Added exact displayed year and month-range validation before reading the result count or clicking Export.
 - Read result-page text through Edge JavaScript in JavaScript click mode, avoiding accidental Terminal text capture when keyboard focus changes.

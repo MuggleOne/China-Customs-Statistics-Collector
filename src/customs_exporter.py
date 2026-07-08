@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
@@ -32,6 +33,8 @@ APPLESCRIPT_DIR = Path(__file__).with_name("applescript")
 NAVIGATE_SCRIPT = APPLESCRIPT_DIR / "navigate_edge.applescript"
 DOM_CLICK_SCRIPT = APPLESCRIPT_DIR / "click_dom.applescript"
 READ_PAGE_SCRIPT = APPLESCRIPT_DIR / "read_page_text.applescript"
+AGGREGATE_NUMERIC_FIELDS = {"第一数量", "第二数量", "美元"}
+AGGREGATE_NOTE_FIELDS = {"备注"}
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,33 @@ def read_commodity_codes(path: Path, year: int | None = None) -> list[str]:
         except (UnicodeDecodeError, csv.Error, ValueError) as error:
             last_error = error
     raise ValueError(f"Could not read commodity codes from {path}: {last_error}")
+
+
+def parse_numeric_cell(value: str) -> Decimal | None:
+    text = value.strip().replace(",", "")
+    if not text:
+        return None
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return None
+
+
+def format_numeric_cell(value: Decimal | None) -> str:
+    if value is None:
+        return ""
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text in {"", "-0"}:
+        text = "0"
+    sign = ""
+    if text.startswith("-"):
+        sign = "-"
+        text = text[1:]
+    integer, dot, fraction = text.partition(".")
+    integer = f"{int(integer or '0'):,}"
+    return f"{sign}{integer}{dot}{fraction}"
 
 
 def validate_base_url(url: str) -> None:
@@ -822,39 +852,135 @@ def merge_query(settings: Settings, state: dict[str, Any], query_name: str) -> d
     final_dir.mkdir(parents=True, exist_ok=True)
     output = final_dir / f"{query_name}.csv"
     temporary = output.with_suffix(".csv.tmp")
-    header_out: list[str] | None = None
+    header_out: list[str] = []
+    sources: list[tuple[dict[str, Any], list[str]]] = []
+    for receipt in receipts:
+        path = Path(receipt["target_file"])
+        encoding = str(receipt["encoding"])
+        with path.open("r", encoding=encoding, newline="") as input_handle:
+            header = next(csv.reader(input_handle))
+        while header and header[-1] == "":
+            header = header[:-1]
+        if not header:
+            raise ValueError(f"Empty CSV header in {path}")
+        if len(set(header)) != len(header):
+            raise ValueError(f"Duplicate CSV header field in {path}: {header}")
+        for field in header:
+            if field not in header_out:
+                header_out.append(field)
+        sources.append((receipt, header))
+
+    should_aggregate = any(
+        int(receipt.get("start_month", query["start_month"])) != int(query["start_month"])
+        or int(receipt.get("end_month", query["end_month"])) != int(query["end_month"])
+        for receipt, _ in sources
+    )
+    numeric_fields = [field for field in header_out if field in AGGREGATE_NUMERIC_FIELDS]
+    key_fields = [
+        field
+        for field in header_out
+        if field not in AGGREGATE_NUMERIC_FIELDS and field not in AGGREGATE_NOTE_FIELDS
+    ]
+
     rows_written = 0
     duplicates = 0
     seen: set[tuple[str, ...]] = set()
     with temporary.open("w", encoding="utf-8-sig", newline="") as output_handle:
         writer = csv.writer(output_handle)
-        for receipt in receipts:
-            path = Path(receipt["target_file"])
-            encoding = str(receipt["encoding"])
-            with path.open("r", encoding=encoding, newline="") as input_handle:
-                reader = csv.reader(input_handle)
-                header = next(reader)
-                if header and header[-1] == "":
-                    header = header[:-1]
-                if header_out is None:
-                    header_out = header
-                    writer.writerow(header_out)
-                elif header != header_out:
-                    raise ValueError(f"Header mismatch in {path}")
-                for row in reader:
-                    if not any(cell.strip() for cell in row):
-                        continue
-                    if row and row[-1] == "":
-                        row = row[:-1]
-                    if len(row) != len(header_out):
-                        raise ValueError(f"Bad column count in {path}: {len(row)} vs {len(header_out)}")
-                    key = tuple(row)
-                    if settings.deduplicate and key in seen:
-                        duplicates += 1
-                        continue
-                    seen.add(key)
-                    writer.writerow(row)
-                    rows_written += 1
+        if header_out:
+            writer.writerow(header_out)
+        if should_aggregate and numeric_fields:
+            aggregated: dict[
+                tuple[str, ...],
+                dict[str, dict[str, Any] | dict[str, Decimal | None] | set[str]],
+            ] = {}
+            source_rows = 0
+            for receipt, source_header in sources:
+                path = Path(receipt["target_file"])
+                encoding = str(receipt["encoding"])
+                with path.open("r", encoding=encoding, newline="") as input_handle:
+                    reader = csv.reader(input_handle)
+                    next(reader)
+                    for row in reader:
+                        if not any(cell.strip() for cell in row):
+                            continue
+                        while len(row) > len(source_header) and row[-1] == "":
+                            row = row[:-1]
+                        if len(row) != len(source_header):
+                            raise ValueError(
+                                f"Bad column count in {path}: {len(row)} vs {len(source_header)}"
+                            )
+                        source_rows += 1
+                        values = dict(zip(source_header, row))
+                        key = tuple(values.get(field, "") for field in key_fields)
+                        if key not in aggregated:
+                            aggregated[key] = {
+                                "values": {field: values.get(field, "") for field in header_out},
+                                "numbers": {field: None for field in numeric_fields},
+                                "bad_numeric_fields": set(),
+                            }
+                        entry = aggregated[key]
+                        stored_values = entry["values"]
+                        numbers = entry["numbers"]
+                        bad_numeric_fields = entry["bad_numeric_fields"]
+                        assert isinstance(stored_values, dict)
+                        assert isinstance(numbers, dict)
+                        assert isinstance(bad_numeric_fields, set)
+                        for field in AGGREGATE_NOTE_FIELDS:
+                            incoming = values.get(field, "").strip()
+                            current = str(stored_values.get(field, "")).strip()
+                            if incoming and not current:
+                                stored_values[field] = incoming
+                        for field in numeric_fields:
+                            incoming_text = values.get(field, "")
+                            parsed = parse_numeric_cell(incoming_text)
+                            if parsed is None:
+                                if incoming_text.strip():
+                                    bad_numeric_fields.add(field)
+                                    if not str(stored_values.get(field, "")).strip():
+                                        stored_values[field] = incoming_text
+                                continue
+                            current = numbers.get(field)
+                            numbers[field] = parsed if current is None else current + parsed
+            for entry in aggregated.values():
+                stored_values = entry["values"]
+                numbers = entry["numbers"]
+                bad_numeric_fields = entry["bad_numeric_fields"]
+                assert isinstance(stored_values, dict)
+                assert isinstance(numbers, dict)
+                assert isinstance(bad_numeric_fields, set)
+                for field in numeric_fields:
+                    if field not in bad_numeric_fields:
+                        stored_values[field] = format_numeric_cell(numbers.get(field))
+                writer.writerow([str(stored_values.get(field, "")) for field in header_out])
+                rows_written += 1
+            duplicates = source_rows - rows_written
+        else:
+            for receipt, source_header in sources:
+                path = Path(receipt["target_file"])
+                encoding = str(receipt["encoding"])
+                with path.open("r", encoding=encoding, newline="") as input_handle:
+                    reader = csv.reader(input_handle)
+                    next(reader)
+                    for row in reader:
+                        if not any(cell.strip() for cell in row):
+                            continue
+                        while len(row) > len(source_header) and row[-1] == "":
+                            row = row[:-1]
+                        if len(row) != len(source_header):
+                            raise ValueError(
+                                f"Bad column count in {path}: {len(row)} vs {len(source_header)}"
+                            )
+                        values = dict(zip(source_header, row))
+                        output_row = [values.get(field, "") for field in header_out]
+                        if settings.deduplicate:
+                            key = tuple(output_row)
+                            if key in seen:
+                                duplicates += 1
+                                continue
+                            seen.add(key)
+                        writer.writerow(output_row)
+                        rows_written += 1
     preserve_existing(output, settings.output_dir / "archive" / "final")
     temporary.replace(output)
     expected = sum(
@@ -862,7 +988,7 @@ def merge_query(settings: Settings, state: dict[str, Any], query_name: str) -> d
         for item in state["completed"].values()
         if item["query_name"] == query_name
     )
-    if not settings.deduplicate and rows_written != expected:
+    if not should_aggregate and not settings.deduplicate and rows_written != expected:
         raise ValueError(f"Merged row mismatch for {query_name}: expected={expected}, actual={rows_written}")
     result = {
         "query_name": query_name,
@@ -871,6 +997,7 @@ def merge_query(settings: Settings, state: dict[str, Any], query_name: str) -> d
         "source_rows": expected,
         "rows_written": rows_written,
         "duplicates_skipped": duplicates,
+        "aggregated": should_aggregate,
         "merged_at": now_text(),
     }
     state["merged"][query_name] = result

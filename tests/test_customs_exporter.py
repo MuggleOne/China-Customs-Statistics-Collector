@@ -271,6 +271,122 @@ class CustomsExporterTests(unittest.TestCase):
             self.assertEqual(count, 2)
             self.assertEqual(encoding, "utf-8-sig")
 
+    def test_merge_accepts_optional_note_column(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            settings = self.make_settings(root)
+            raw_dir = settings.output_dir / "raw" / "sample"
+            raw_dir.mkdir(parents=True)
+            plain = raw_dir / "plain.csv"
+            noted = raw_dir / "noted.csv"
+            with plain.open("w", encoding="gb18030", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["商品编码", "金额", ""])
+                writer.writerow(["01012100", "1", ""])
+            with noted.open("w", encoding="gb18030", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["商品编码", "金额", "备注", ""])
+                writer.writerow(["01012900", "2", "-", ""])
+            completed = {}
+            for index, path in enumerate((plain, noted), start=1):
+                completed[f"part{index}"] = {
+                    "task_id": f"part{index}",
+                    "query_name": "sample",
+                    "start_index": index,
+                    "end_index": index,
+                    "record_count": 1,
+                    "target_file": str(path),
+                    "encoding": "gb18030",
+                }
+            state = {
+                "version": 1,
+                "config_fingerprint": settings.fingerprint,
+                "queue": [],
+                "active": None,
+                "completed": completed,
+                "failures": {},
+                "merged": {},
+            }
+            result = merge_query(settings, state, "sample")
+            with Path(result["output"]).open(
+                "r", encoding="utf-8-sig", newline=""
+            ) as handle:
+                rows = list(csv.reader(handle))
+            self.assertEqual(rows[0], ["商品编码", "金额", "备注"])
+            self.assertEqual(rows[1], ["01012100", "1", ""])
+            self.assertEqual(rows[2], ["01012900", "2", "-"])
+
+    def test_merge_aggregates_partial_month_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            settings = self.make_settings(root)
+            raw_dir = settings.output_dir / "raw" / "sample"
+            raw_dir.mkdir(parents=True)
+            header = [
+                "商品编码",
+                "商品名称",
+                "贸易伙伴编码",
+                "贸易伙伴名称",
+                "贸易方式编码",
+                "贸易方式名称",
+                "注册地编码",
+                "注册地名称",
+                "第一数量",
+                "第一计量单位",
+                "第二数量",
+                "第二计量单位",
+                "美元",
+                "备注",
+                "",
+            ]
+            rows = [
+                ["39269010", "塑料制品", "502", "美国", "10", "一般贸易", "44", "广东省", "1,200", "千克", "0", "", "17,165", "-", ""],
+                ["39269010", "塑料制品", "502", "美国", "10", "一般贸易", "44", "广东省", "800", "千克", "0", "", "2,835", "-", ""],
+            ]
+            paths = []
+            for index, row in enumerate(rows, start=1):
+                path = raw_dir / f"part{index}.csv"
+                with path.open("w", encoding="gb18030", newline="") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(header)
+                    writer.writerow(row)
+                paths.append(path)
+            completed = {}
+            for index, path in enumerate(paths, start=1):
+                completed[f"part{index}"] = {
+                    "task_id": f"part{index}",
+                    "query_name": "sample",
+                    "start_index": 1,
+                    "end_index": 1,
+                    "start_month": 1 if index == 1 else 7,
+                    "end_month": 6 if index == 1 else 12,
+                    "record_count": 1,
+                    "target_file": str(path),
+                    "encoding": "gb18030",
+                }
+            state = {
+                "version": 1,
+                "config_fingerprint": settings.fingerprint,
+                "queue": [],
+                "active": None,
+                "completed": completed,
+                "failures": {},
+                "merged": {},
+            }
+            result = merge_query(settings, state, "sample")
+            with Path(result["output"]).open(
+                "r", encoding="utf-8-sig", newline=""
+            ) as handle:
+                merged = list(csv.DictReader(handle))
+            self.assertTrue(result["aggregated"])
+            self.assertEqual(result["source_rows"], 2)
+            self.assertEqual(result["rows_written"], 1)
+            self.assertEqual(result["duplicates_skipped"], 1)
+            self.assertEqual(merged[0]["第一数量"], "2,000")
+            self.assertEqual(merged[0]["第二数量"], "0")
+            self.assertEqual(merged[0]["美元"], "20,000")
+            self.assertEqual(merged[0]["备注"], "-")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
